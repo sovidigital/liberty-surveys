@@ -73,6 +73,24 @@ const GENERIC_POLITICAL_TERMS = new Set([
   'leader',
 ]);
 
+// Common words that don't indicate story-level similarity
+const STOPWORDS = new Set([
+  'the', 'a', 'an', 'and', 'or', 'but', 'in', 'on', 'at', 'to', 'for', 'of',
+  'with', 'by', 'from', 'as', 'is', 'was', 'are', 'were', 'be', 'been', 'being',
+  'have', 'has', 'had', 'do', 'does', 'did', 'will', 'would', 'could', 'should',
+  'may', 'might', 'must', 'shall', 'can', 'need', 'this', 'that', 'these', 'those',
+  'it', 'its', 'he', 'she', 'they', 'we', 'you', 'i', 'his', 'her', 'their', 'our',
+  'my', 'your', 'who', 'what', 'which', 'when', 'where', 'why', 'how', 'all', 'each',
+  'every', 'both', 'few', 'more', 'most', 'other', 'some', 'such', 'no', 'nor', 'not',
+  'only', 'own', 'same', 'so', 'than', 'too', 'very', 'just', 'also', 'now', 'here',
+  'there', 'then', 'once', 'if', 'any', 'about', 'after', 'before', 'over', 'under',
+  'again', 'further', 'new', 'says', 'said', 'report', 'reports', 'news', 'latest',
+  'us', 'u.s.', 'u.s', 'america', 'american', 'americans', 'right', 'rights',
+]);
+
+// Minimum number of distinctive words that must match to consider a story similar
+const MIN_DISTINCTIVE_WORD_MATCHES = 2;
+
 const DEFAULT_GENERATION_TIMEOUT_MS = 240000; // 4 minutes default for standalone Lambda (5min limit)
 const MIN_TIME_FOR_LLM_RETRY_MS = 30000; // Need at least 30s remaining to attempt another LLM call
 const MIN_TIME_FOR_FALLBACK_MS = 10000; // Reserve 10s for evergreen fallback
@@ -219,6 +237,98 @@ function escapeRegex(str: string): string {
   return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+/**
+ * Extracts distinctive words from article titles that could indicate story identity.
+ * Removes stopwords, generic political terms, and very short words.
+ * Returns unique words that appear in multiple article titles (indicating a coherent story).
+ */
+export function extractDistinctiveWordsFromCluster(articles: Array<{ title: string }>): Set<string> {
+  const wordCounts = new Map<string, number>();
+  
+  for (const article of articles) {
+    const words = article.title
+      .toLowerCase()
+      .replace(/['']/g, "'")
+      .replace(/[^a-z0-9\s'-]/g, ' ')
+      .split(/\s+/)
+      .filter(word => {
+        const cleaned = word.replace(/^['-]+|['-]+$/g, '');
+        return (
+          cleaned.length >= 4 &&
+          !STOPWORDS.has(cleaned) &&
+          !GENERIC_POLITICAL_TERMS.has(cleaned) &&
+          !/^\d+$/.test(cleaned)
+        );
+      })
+      .map(word => word.replace(/^['-]+|['-]+$/g, ''));
+    
+    const uniqueInArticle = new Set(words);
+    for (const word of uniqueInArticle) {
+      wordCounts.set(word, (wordCounts.get(word) || 0) + 1);
+    }
+  }
+  
+  const distinctiveWords = new Set<string>();
+  const minArticleCount = Math.max(2, Math.floor(articles.length * 0.3));
+  
+  for (const [word, count] of wordCounts) {
+    if (count >= minArticleCount) {
+      distinctiveWords.add(word);
+    }
+  }
+  
+  return distinctiveWords;
+}
+
+/**
+ * Checks if the articles in a cluster are about the same underlying story
+ * as a recent poll, even if the topic label is generic.
+ * 
+ * This catches cases like:
+ * - Topic label: "bill" (generic)
+ * - Article titles mention: "Epstein", "veto", "override" 
+ * - Recent poll: "Should Congress override Trump's veto of the Epstein Files bill?"
+ * 
+ * If multiple distinctive words from the cluster's articles appear in a recent
+ * poll question, the underlying story is considered the same.
+ */
+export function isClusterStoryTooSimilar(
+  articles: Array<{ title: string }>,
+  recentPollQuestions: string[]
+): { isSimilar: boolean; matchedWords: string[]; matchedQuestion: string | null } {
+  if (articles.length === 0 || recentPollQuestions.length === 0) {
+    return { isSimilar: false, matchedWords: [], matchedQuestion: null };
+  }
+  
+  const distinctiveWords = extractDistinctiveWordsFromCluster(articles);
+  
+  if (distinctiveWords.size < MIN_DISTINCTIVE_WORD_MATCHES) {
+    return { isSimilar: false, matchedWords: [], matchedQuestion: null };
+  }
+  
+  for (const question of recentPollQuestions) {
+    const questionLower = question.toLowerCase();
+    const matchedWords: string[] = [];
+    
+    for (const word of distinctiveWords) {
+      const wordBoundaryPattern = new RegExp(`\\b${escapeRegex(word)}\\b`);
+      if (wordBoundaryPattern.test(questionLower)) {
+        matchedWords.push(word);
+      }
+    }
+    
+    if (matchedWords.length >= MIN_DISTINCTIVE_WORD_MATCHES) {
+      return { 
+        isSimilar: true, 
+        matchedWords, 
+        matchedQuestion: question.slice(0, 100) 
+      };
+    }
+  }
+  
+  return { isSimilar: false, matchedWords: [], matchedQuestion: null };
+}
+
 interface TopicCandidate {
   topic: TopicCluster;
   reason: string;
@@ -227,6 +337,13 @@ interface TopicCandidate {
 /**
  * Selects all suitable topic candidates from clusters, ordered by score.
  * Each candidate passes the minimum requirements for poll generation.
+ * 
+ * Two-layer duplicate detection:
+ * 1. Topic-label check: Specific (non-generic) topic labels are blocked if they
+ *    appear in recent poll questions
+ * 2. Story-level check: Even with generic topic labels, clusters are blocked if
+ *    their distinctive article words match recent poll questions (catches repeated
+ *    stories like the Dec 17-19 Epstein veto override scenario)
  */
 function selectCandidateTopics(
   clusters: TopicCluster[],
@@ -243,7 +360,13 @@ function selectCandidateTopics(
     }
     
     if (isTopicTooSimilarToRecent(cluster.topic, recentTopics)) {
-      console.log(`[GENERATOR] Skipping "${cluster.topic}" - too similar to recent poll`);
+      console.log(`[GENERATOR] Skipping "${cluster.topic}" - topic label too similar to recent poll`);
+      continue;
+    }
+    
+    const storyCheck = isClusterStoryTooSimilar(cluster.articles, recentTopics);
+    if (storyCheck.isSimilar) {
+      console.log(`[GENERATOR] Skipping "${cluster.topic}" - story too similar to recent poll (matched words: ${storyCheck.matchedWords.join(', ')}; question: "${storyCheck.matchedQuestion}...")`);
       continue;
     }
     
