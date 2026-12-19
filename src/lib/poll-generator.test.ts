@@ -2,6 +2,8 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { 
   isTopicTooSimilarToRecent, 
   isNearPass,
+  extractDistinctiveWordsFromCluster,
+  isClusterStoryTooSimilar,
   MAX_TOPICS_TO_TRY,
   NEAR_PASS_OVERALL_THRESHOLD,
   NEAR_PASS_INDIVIDUAL_THRESHOLD,
@@ -555,5 +557,378 @@ describe('fallback_reason field scenarios', () => {
     expect(fullReason).toContain('no near-pass candidates');
     expect(fullReason).toContain('scores below 0.6');
     expect(fullReason).toContain('Using evergreen poll');
+  });
+});
+
+// ============================================================================
+// Story-Level Similarity Detection Tests (Dec 17-19 Repeat Poll Bug Fix)
+// ============================================================================
+
+describe('extractDistinctiveWordsFromCluster', () => {
+  describe('extracts distinctive words from article titles', () => {
+    it('extracts words appearing in multiple articles', () => {
+      const articles = [
+        { title: 'Congress Overrides Trump Veto on Epstein Files Bill' },
+        { title: 'House Votes to Override Presidential Veto on Epstein Documents' },
+        { title: 'Senate Joins House in Overriding Epstein Files Veto' },
+        { title: 'Trump Veto Overridden by Congress on Epstein Transparency Act' },
+      ];
+      
+      const words = extractDistinctiveWordsFromCluster(articles);
+      
+      expect(words.has('epstein')).toBe(true);
+      expect(words.has('veto')).toBe(true);
+      expect(words.has('trump')).toBe(true);
+      expect(words.has('files')).toBe(true);
+    });
+
+    it('filters out generic political terms', () => {
+      const articles = [
+        { title: 'Congress Passes New Climate Bill' },
+        { title: 'Senate Approves Climate Legislation' },
+        { title: 'House Votes on Climate Change Act' },
+      ];
+      
+      const words = extractDistinctiveWordsFromCluster(articles);
+      
+      expect(words.has('congress')).toBe(false);
+      expect(words.has('senate')).toBe(false);
+      expect(words.has('house')).toBe(false);
+      expect(words.has('bill')).toBe(false);
+      expect(words.has('legislation')).toBe(false);
+      expect(words.has('climate')).toBe(true);
+    });
+
+    it('filters out stopwords', () => {
+      const articles = [
+        { title: 'The New Tax Reform Plan Would Change Everything' },
+        { title: 'Tax Reform Could Transform the Economy' },
+        { title: 'Major Tax Reform Expected This Year' },
+      ];
+      
+      const words = extractDistinctiveWordsFromCluster(articles);
+      
+      expect(words.has('the')).toBe(false);
+      expect(words.has('would')).toBe(false);
+      expect(words.has('could')).toBe(false);
+      expect(words.has('reform')).toBe(true);
+    });
+
+    it('filters out very short words', () => {
+      const articles = [
+        { title: 'AI and ML in Healthcare Reform' },
+        { title: 'AI Healthcare Revolution Begins' },
+        { title: 'Healthcare AI Transformation' },
+      ];
+      
+      const words = extractDistinctiveWordsFromCluster(articles);
+      
+      expect(words.has('ai')).toBe(false);
+      expect(words.has('ml')).toBe(false);
+      expect(words.has('healthcare')).toBe(true);
+    });
+
+    it('requires words to appear in at least 30% of articles', () => {
+      const articles = [
+        { title: 'Epstein Files Released After Veto Override' },
+        { title: 'Congress Overrides Veto on Document Release' },
+        { title: 'Trump Veto Overturned by Senate' },
+        { title: 'Federal Probe into Financial Records' },
+        { title: 'Investigation Continues Amid Controversy' },
+      ];
+      
+      const words = extractDistinctiveWordsFromCluster(articles);
+      
+      expect(words.has('veto')).toBe(true);
+      expect(words.has('epstein')).toBe(false);
+    });
+  });
+
+  describe('edge cases', () => {
+    it('returns empty set for empty articles array', () => {
+      const words = extractDistinctiveWordsFromCluster([]);
+      expect(words.size).toBe(0);
+    });
+
+    it('returns empty set for single article', () => {
+      const articles = [{ title: 'Major Infrastructure Bill Passes House' }];
+      const words = extractDistinctiveWordsFromCluster(articles);
+      expect(words.size).toBe(0);
+    });
+
+    it('handles articles with minimal text', () => {
+      const articles = [
+        { title: 'Tax' },
+        { title: 'Tax Update' },
+        { title: 'Tax News' },
+      ];
+      const words = extractDistinctiveWordsFromCluster(articles);
+      expect(words.size).toBe(0);
+    });
+  });
+});
+
+describe('isClusterStoryTooSimilar', () => {
+  describe('Dec 17-19 Epstein veto override scenario (must block repeated story)', () => {
+    const epsteinArticles = [
+      { title: 'Congress Overrides Trump Veto on Epstein Files Bill' },
+      { title: 'House Votes to Override Presidential Veto on Epstein Documents' },
+      { title: 'Senate Joins House in Overriding Epstein Files Veto' },
+      { title: 'Trump Veto Overridden: Epstein Files to Be Released' },
+      { title: 'Bipartisan Support for Epstein Transparency Act Override' },
+    ];
+
+    it('blocks cluster when Dec 17 poll was about the same story', () => {
+      const recentPolls = [
+        'should congress override president trump\'s veto of the bill requiring the release of additional jeffrey epstein investigation files?',
+      ];
+      
+      const result = isClusterStoryTooSimilar(epsteinArticles, recentPolls);
+      
+      expect(result.isSimilar).toBe(true);
+      expect(result.matchedWords.length).toBeGreaterThanOrEqual(2);
+      expect(result.matchedWords.some(w => w.includes('epstein'))).toBe(true);
+    });
+
+    it('blocks cluster when Dec 18 poll was about the same story', () => {
+      const recentPolls = [
+        'was congress right to override the president\'s veto of the bill on additional epstein-related files?',
+      ];
+      
+      const result = isClusterStoryTooSimilar(epsteinArticles, recentPolls);
+      
+      expect(result.isSimilar).toBe(true);
+      expect(result.matchedWords.some(w => w.includes('epstein'))).toBe(true);
+    });
+
+    it('blocks cluster when Dec 19 poll was about the same story', () => {
+      const recentPolls = [
+        'was congress right to override president trump\'s veto of the epstein files transparency act?',
+      ];
+      
+      const result = isClusterStoryTooSimilar(epsteinArticles, recentPolls);
+      
+      expect(result.isSimilar).toBe(true);
+      expect(result.matchedWords.some(w => w.includes('epstein'))).toBe(true);
+    });
+
+    it('blocks cluster when multiple similar polls exist', () => {
+      const recentPolls = [
+        'should congress override president trump\'s veto of the bill requiring the release of additional jeffrey epstein investigation files?',
+        'was congress right to override the president\'s veto of the bill on additional epstein-related files?',
+      ];
+      
+      const result = isClusterStoryTooSimilar(epsteinArticles, recentPolls);
+      
+      expect(result.isSimilar).toBe(true);
+    });
+  });
+
+  describe('allows different stories with shared generic terms (PR #22 goal preserved)', () => {
+    it('allows tariff story when recent poll was about healthcare', () => {
+      const tariffArticles = [
+        { title: 'Trump Announces New Tariffs on Chinese Imports' },
+        { title: 'Administration Proposes 25% Tariff Increase' },
+        { title: 'Business Groups React to Tariff Announcement' },
+        { title: 'Economists Warn of Tariff Impact on Consumers' },
+      ];
+      
+      const recentPolls = [
+        'should the administration expand medicare coverage for seniors?',
+        'is the president\'s healthcare plan good for america?',
+      ];
+      
+      const result = isClusterStoryTooSimilar(tariffArticles, recentPolls);
+      
+      expect(result.isSimilar).toBe(false);
+    });
+
+    it('allows immigration story when recent poll was about climate', () => {
+      const immigrationArticles = [
+        { title: 'Border Crisis Intensifies as Migrants Arrive' },
+        { title: 'Administration Tightens Asylum Rules' },
+        { title: 'Immigration Reform Debate Heats Up in Congress' },
+        { title: 'Deportation Policies Under Scrutiny' },
+      ];
+      
+      const recentPolls = [
+        'should the government invest more in renewable energy?',
+        'is climate change legislation necessary for the economy?',
+      ];
+      
+      const result = isClusterStoryTooSimilar(immigrationArticles, recentPolls);
+      
+      expect(result.isSimilar).toBe(false);
+    });
+
+    it('allows tech regulation story when recent poll was about military spending', () => {
+      const techArticles = [
+        { title: 'Facebook Faces Antitrust Investigation' },
+        { title: 'Tech Giants Under Congressional Scrutiny' },
+        { title: 'Google Antitrust Case Moves Forward' },
+        { title: 'Silicon Valley Braces for Regulation' },
+      ];
+      
+      const recentPolls = [
+        'should the defense budget be increased for national security?',
+        'is the military spending plan appropriate for current threats?',
+      ];
+      
+      const result = isClusterStoryTooSimilar(techArticles, recentPolls);
+      
+      expect(result.isSimilar).toBe(false);
+    });
+
+    it('allows different "president" stories (tariff vs scandal)', () => {
+      const presidentTariffArticles = [
+        { title: 'President Trump Announces Tariff Exemptions' },
+        { title: 'Trump Administration Revises Trade Policy' },
+        { title: 'Presidential Tariff Decision Affects Markets' },
+        { title: 'Trump Trade War Enters New Phase' },
+      ];
+      
+      const recentPolls = [
+        'should the president be investigated for campaign finance violations?',
+        'is the administration handling the scandal appropriately?',
+      ];
+      
+      const result = isClusterStoryTooSimilar(presidentTariffArticles, recentPolls);
+      
+      expect(result.isSimilar).toBe(false);
+    });
+  });
+
+  describe('edge cases', () => {
+    it('returns not similar for empty articles', () => {
+      const result = isClusterStoryTooSimilar([], ['some poll question']);
+      expect(result.isSimilar).toBe(false);
+    });
+
+    it('returns not similar for empty recent polls', () => {
+      const articles = [
+        { title: 'Major Infrastructure Bill Advances' },
+        { title: 'Infrastructure Spending Debate Continues' },
+      ];
+      const result = isClusterStoryTooSimilar(articles, []);
+      expect(result.isSimilar).toBe(false);
+    });
+
+    it('returns not similar when fewer than 2 distinctive words found', () => {
+      const articles = [
+        { title: 'Congress Debates Bill' },
+        { title: 'Senate Reviews Legislation' },
+      ];
+      const recentPolls = ['should congress pass the tax reform bill?'];
+      const result = isClusterStoryTooSimilar(articles, recentPolls);
+      expect(result.isSimilar).toBe(false);
+    });
+
+    it('provides matched words and question excerpt when similar', () => {
+      const articles = [
+        { title: 'Epstein Files Investigation Continues Amid Controversy' },
+        { title: 'Jeffrey Epstein Documents Under Review by Justice Department' },
+        { title: 'Epstein Case Files Reveal New Information' },
+        { title: 'Government Prepares Epstein Files for Release' },
+        { title: 'Public Awaits Epstein Investigation Files' },
+      ];
+      const recentPolls = ['should the government release the epstein investigation files?'];
+      
+      const result = isClusterStoryTooSimilar(articles, recentPolls);
+      
+      expect(result.matchedWords.length).toBeGreaterThan(0);
+      expect(result.matchedQuestion).toBeTruthy();
+    });
+  });
+
+  describe('combined with topic-label check creates complete protection', () => {
+    it('topic-label check catches specific topic overlap', () => {
+      const recentPolls = ['should tariff rates be increased on imports?'];
+      
+      expect(isTopicTooSimilarToRecent('tariff', recentPolls)).toBe(true);
+    });
+
+    it('story-level check catches repeated story with generic topic label', () => {
+      const articles = [
+        { title: 'Trump Tariff Plan Faces Opposition from Business Groups' },
+        { title: 'Administration Tariff Proposal Criticized by Economists' },
+        { title: 'Major Tariff Changes Would Impact Consumer Prices' },
+        { title: 'Retail Industry Warns Against Tariff Implementation' },
+        { title: 'Trade Experts Analyze Tariff Proposal Impact' },
+      ];
+      
+      const recentPolls = ['should the new tariff proposal be enacted for chinese imports?'];
+      
+      const topicIsGeneric = isTopicTooSimilarToRecent('bill', recentPolls) === false;
+      expect(topicIsGeneric).toBe(true);
+      
+      const storyResult = isClusterStoryTooSimilar(articles, recentPolls);
+      expect(storyResult.isSimilar).toBe(true);
+      expect(storyResult.matchedWords).toContain('tariff');
+    });
+  });
+});
+
+describe('real-world repeat poll prevention scenarios', () => {
+  describe('scenario: same story persists across multiple days', () => {
+    it('should block Epstein story on day 2 after publishing on day 1', () => {
+      const day2Articles = [
+        { title: 'Congress Finalizes Override of Trump Epstein Veto' },
+        { title: 'Epstein Files Bill Becomes Law After Veto Override' },
+        { title: 'What the Epstein Files Release Means for Victims' },
+        { title: 'Trump Veto Overridden: Next Steps for Epstein Documents' },
+      ];
+      
+      const day1Poll = 'should congress override president trump\'s veto of the bill requiring the release of additional jeffrey epstein investigation files?';
+      
+      const result = isClusterStoryTooSimilar(day2Articles, [day1Poll]);
+      expect(result.isSimilar).toBe(true);
+    });
+
+    it('should block Epstein story on day 3 after publishing on days 1 and 2', () => {
+      const day3Articles = [
+        { title: 'Epstein Transparency Act Takes Effect After Override' },
+        { title: 'Federal Agencies Prepare Epstein File Release' },
+        { title: 'Public Awaits Epstein Documents After Trump Veto Defeat' },
+        { title: 'Override Vote Fallout: What\'s Next for Epstein Investigation' },
+      ];
+      
+      const previousPolls = [
+        'should congress override president trump\'s veto of the bill requiring the release of additional jeffrey epstein investigation files?',
+        'was congress right to override the president\'s veto of the bill on additional epstein-related files?',
+      ];
+      
+      const result = isClusterStoryTooSimilar(day3Articles, previousPolls);
+      expect(result.isSimilar).toBe(true);
+    });
+  });
+
+  describe('scenario: different stories with similar political context', () => {
+    it('should allow Supreme Court nomination story after judicial reform poll', () => {
+      const nominationArticles = [
+        { title: 'Trump Nominates Conservative Judge to Supreme Court' },
+        { title: 'Senate Prepares for Contentious Confirmation Battle' },
+        { title: 'Legal Experts Analyze Nomination Strategy' },
+        { title: 'Democrats Pledge Opposition to Court Nominee' },
+      ];
+      
+      const recentPoll = 'should congress pass the judicial term limits reform act?';
+      
+      const result = isClusterStoryTooSimilar(nominationArticles, [recentPoll]);
+      expect(result.isSimilar).toBe(false);
+    });
+
+    it('should allow infrastructure story after climate policy poll', () => {
+      const infrastructureArticles = [
+        { title: 'Bipartisan Infrastructure Deal Takes Shape' },
+        { title: 'Roads and Bridges Package Gains Support' },
+        { title: 'Transportation Secretary Outlines Spending Plan' },
+        { title: 'Business Groups Back Infrastructure Investment' },
+      ];
+      
+      const recentPoll = 'should the government mandate electric vehicle adoption by 2035?';
+      
+      const result = isClusterStoryTooSimilar(infrastructureArticles, [recentPoll]);
+      expect(result.isSimilar).toBe(false);
+    });
   });
 });
